@@ -296,3 +296,113 @@ sequentially without any gaps.
 For the key sequence, each key is represented by the following components:
 1. The length of the serialised key (16 bit)
 2. The serialised key
+
+### Trie index
+
+The trie index type is intended for keys that share long prefixes, such as
+keys made of a common textual prefix and a counter, or composite keys whose
+first component is the same for many keys. Like the ordinary index, it places
+no constraints on the keys.
+
+The index describes one _group_ of pages per key/operation pair that overflows
+and one per page that fully comprises one or more key/operation pairs. For each
+group it stores the number of pages and a _separator_:
+* The separator of the first group is the empty string.
+* The separator of every other group is the shortest prefix of the group's
+  first key that is greater than the last key of the preceding group.
+
+The separators are strictly increasing. A search for a key yields the page span
+of the group with the largest separator that is less than or equal to the key.
+If the key is in the run, this is the page span that contains it. If it is not,
+all keys in pages before the result are less than the key and all keys in pages
+after the result are greater than the key.
+
+The separators are stored in a path-compressed trie. The trie has a node for
+each separator and for each position where two separators branch, and nothing
+else. Each edge is labelled with the bytes between its two nodes, so labels are
+never empty. The path from the root to a node spells out a byte string; a node
+whose string is a separator is _terminal_, and every node that is not terminal
+has at least two children. The children of a node are ordered by the first byte
+of their labels, which are distinct. Since the separators are increasing, the
+groups are in preorder: the group of a node comes before the groups of its
+descendants, and the children come in order. Each node stores, for each child,
+the number of pages in the child's subtree, so that a search can compute page
+numbers while walking down from the root without visiting the subtrees that it
+skips.
+
+The nodes are serialised in postorder: every node comes after all nodes in its
+subtree, and the root comes last. A node refers to a child by the distance from
+the start of the node back to the start of the child. This order allows a node
+to be written out as soon as a separator arrives that is not in its subtree,
+while the nodes on the path of the most recent separator stay in memory.
+
+The type of trie indexes is denoted by the number 3. The type–version indicator
+in a serialised trie index is padded to 64 bits.
+
+For version 1, the file contents after the type–version indicator consist of
+the following:
+1. The sequence of nodes, in postorder
+2. Padding to 64 bit alignment
+3. A footer, which consists of the following:
+   1. The size of the sequence of nodes in bytes (64 bit)
+   2. The offset of the root node relative to the start of the sequence of
+      nodes (64 bit)
+   3. The number of groups (64 bit)
+   4. The number of pages (64 bit)
+   5. The number of keys in the corresponding run (64 bit)
+
+The sequence of nodes can be written out incrementally, while the remaining
+parts can only be written upon completion of the index. The padding bytes of the
+type–version indicator and the padding bytes after the sequence of nodes must be
+zero. If there are no groups, the sequence of nodes is empty and the offset of
+the root is zero.
+
+The size of the whole serialised index is a multiple of 64 bits, so that the
+footer can be accessed with natural alignment, and the in-memory index can use
+the serialised index directly as its backing memory.
+
+|     |                  | elements | size   | alignment | trailing padding to |
+|-----|------------------|----------|--------|-----------|---------------------|
+| 0   | type, version    | 1        | 32 bit | 32 bit    | 64 bit (at the end) |
+| 1   | nodes            | n        |        |           | 64 bit (at the end) |
+| 2.1 | size of nodes    | 1        | 64 bit | 64 bit    |                     |
+| 2.2 | offset of root   | 1        | 64 bit | 64 bit    |                     |
+| 2.3 | number of groups | 1        | 64 bit | 64 bit    |                     |
+| 2.4 | number of pages  | 1        | 64 bit | 64 bit    |                     |
+| 2.5 | number of keys   | 1        | 64 bit | 64 bit    |                     |
+
+Each node is represented by the following components, where all numbers are
+variable-length numbers that store 7 bits per byte, least significant group
+first, with the most significant bit of each byte set exactly if more bytes
+follow, and that use at most 5 bytes. Each number must be stored with the
+fewest possible bytes, so the last byte of a number of more than one byte must
+not be zero:
+1. The number of children, multiplied by 2, plus 1 if the node is terminal and
+   0 otherwise
+2. If the node is terminal, the number of pages of its group, which must be
+   between 1 and 2^32; nothing otherwise
+3. For each child, in order:
+   1. The length of the label, which must not be zero
+   2. The label
+   3. The number of pages in the child's subtree
+   4. The distance from the start of this node back to the start of the child,
+      which must not be zero
+
+For example, consider four groups: a page with the keys `aa` to `ab`, a page
+with the keys `ac` to `ad`, a value for the key `b` that spans three pages, and
+a page with the keys `ba` to `bb`. The separators are the empty string, `ac`,
+`b`, and `ba`. The trie has the root, which is terminal, with two children: a
+terminal node with the label `ac` and a terminal node with the label `b`, which
+has a terminal child with the label `a`. In postorder, the nodes are as follows,
+written as hexadecimal bytes:
+1. `01 01` at offset 0, the node for `ac`: no children, one page
+2. `01 01` at offset 2, the node for `ba`: no children, one page
+3. `03 03 01 61 01 02` at offset 4, the node for `b`: one child, three pages;
+   the child has the label `a`, one page in its subtree, and starts 2 bytes
+   back
+4. `05 01 02 61 63 01 0a 01 62 04 06` at offset 10, the root: two children,
+   one page; the first child has the label `ac`, one page, and starts 10 bytes
+   back; the second has the label `b`, four pages, and starts 6 bytes back
+
+The nodes take 21 bytes, followed by 3 bytes of padding. The footer consists of
+the numbers 21, 10, 4, and 6, followed by the number of keys.
